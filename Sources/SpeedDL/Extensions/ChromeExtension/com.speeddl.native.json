@@ -1,0 +1,9 @@
+{
+    "name": "com.speeddl.native",
+    "description": "SpeedDL Native Messaging Host - bridges Chrome extension to SpeedDL app",
+    "path": "/usr/local/bin/speeddl-native-host",
+    "type": "stdio",
+    "allowed_origins": [
+        "chrome-extension://EXTENSION_ID_HERE/"
+    ]
+}

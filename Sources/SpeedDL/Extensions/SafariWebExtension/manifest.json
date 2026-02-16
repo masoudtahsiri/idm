@@ -1,0 +1,34 @@
+{
+    "manifest_version": 2,
+    "name": "SpeedDL",
+    "version": "1.0",
+    "description": "Capture download links and send them to SpeedDL for high-speed downloading",
+    "icons": {
+        "48": "icons/icon-48.png",
+        "96": "icons/icon-96.png",
+        "128": "icons/icon-128.png"
+    },
+    "permissions": [
+        "activeTab",
+        "nativeMessaging",
+        "contextMenus",
+        "storage"
+    ],
+    "background": {
+        "scripts": ["background.js"],
+        "persistent": true
+    },
+    "content_scripts": [
+        {
+            "matches": ["<all_urls>"],
+            "js": ["content.js"],
+            "run_at": "document_end"
+        }
+    ],
+    "browser_action": {
+        "default_popup": "popup.html",
+        "default_icon": {
+            "48": "icons/icon-48.png"
+        }
+    }
+}
