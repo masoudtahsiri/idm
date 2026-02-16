@@ -382,10 +382,12 @@ struct MainWindow: View {
                     }
                 }
 
-                Button {
-                    openWindow(value: task.id)
-                } label: {
-                    Label("Info", systemImage: "info.circle")
+                if task.state != .completed {
+                    Button {
+                        openWindow(value: task.id)
+                    } label: {
+                        Label("Info", systemImage: "info.circle")
+                    }
                 }
 
                 Button {
@@ -423,8 +425,10 @@ struct MainWindow: View {
 
         Divider()
 
-        Button("Info") {
-            openWindow(value: task.id)
+        if task.state != .completed {
+            Button("Info") {
+                openWindow(value: task.id)
+            }
         }
 
         Button("Copy URL") {

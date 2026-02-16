@@ -1,6 +1,5 @@
 import Foundation
 import SwiftData
-import UserNotifications
 import AppKit
 
 @Observable
@@ -93,80 +92,128 @@ final class DownloadEngine: @unchecked Sendable {
         guard let active = activeDownloads[taskId] else { return }
         let task = active.task
 
-        guard let url = URL(string: task.url) else {
+        // Read initial task properties on main actor to avoid threading issues
+        let taskURL: String = await MainActor.run { task.url }
+        guard let url = URL(string: taskURL) else {
             active.state = .failed
-            task.state = .failed
-            task.errorMessage = "Invalid URL"
+            await MainActor.run {
+                task.state = .failed
+                task.errorMessage = "Invalid URL"
+            }
             return
         }
 
         do {
             var effectiveURL = url
-            var segmentCount = task.segmentCount
+            var segmentCount = await MainActor.run { task.segmentCount }
+
+            // Read task properties we need
+            let initialFileSize = await MainActor.run { task.fileSize }
 
             // Phase 1: Probe — skip if we already have file info from a previous attempt
-            if task.fileSize <= 0 {
+            if initialFileSize <= 0 {
                 active.state = .probing
-                task.state = .probing
+                await MainActor.run { task.state = .probing }
 
                 let probe = try await prober.probe(url: url)
 
-                task.fileSize = probe.fileSize
-                task.supportsRange = probe.supportsRange
-                task.etag = probe.etag
-                task.lastModified = probe.lastModified
+                await MainActor.run {
+                    task.fileSize = probe.fileSize
+                    task.supportsRange = probe.supportsRange
+                    task.etag = probe.etag
+                    task.lastModified = probe.lastModified
 
-                if task.fileName.isEmpty || task.fileName == "download" {
-                    task.fileName = probe.fileName
-                    task.category = DownloadCategory.categorize(filename: probe.fileName)
+                    if task.fileName.isEmpty || task.fileName == "download" {
+                        task.fileName = probe.fileName
+                        task.category = DownloadCategory.categorize(filename: probe.fileName)
+                    }
                 }
 
                 if probe.supportsRange {
                     let verified = await prober.verifyRangeSupport(url: url)
-                    task.supportsRange = verified
+                    await MainActor.run { task.supportsRange = verified }
                 }
 
-                if task.segmentCount > 0 {
-                    segmentCount = task.supportsRange ? task.segmentCount : 1
-                } else if task.supportsRange && task.fileSize > 0 {
+                // Read updated values after probe
+                let (storedSegCount, supportsRange, fileSize) = await MainActor.run {
+                    (task.segmentCount, task.supportsRange, task.fileSize)
+                }
+
+                if storedSegCount > 0 {
+                    segmentCount = supportsRange ? storedSegCount : 1
+                } else if supportsRange && fileSize > 0 {
                     segmentCount = AppSettings.segmentCount(
-                        forFileSize: task.fileSize,
+                        forFileSize: fileSize,
                         singleConnectionSpeed: probe.singleConnectionSpeed
                     )
-                    task.segmentCount = segmentCount
+                    await MainActor.run { task.segmentCount = segmentCount }
                 } else {
                     segmentCount = 1
-                    task.segmentCount = 1
+                    await MainActor.run { task.segmentCount = 1 }
                 }
 
                 effectiveURL = probe.redirectedURL ?? url
             } else {
                 // Already probed — reuse stored info, URLSession follows redirects
-                if task.segmentCount <= 0 && task.supportsRange && task.fileSize > 0 {
-                    // Auto mode — calculate from file size heuristic
+                let (storedSegCount, supportsRange, fileSize) = await MainActor.run {
+                    (task.segmentCount, task.supportsRange, task.fileSize)
+                }
+                if storedSegCount <= 0 && supportsRange && fileSize > 0 {
                     segmentCount = AppSettings.segmentCount(
-                        forFileSize: task.fileSize,
+                        forFileSize: fileSize,
                         singleConnectionSpeed: 0
                     )
-                    task.segmentCount = segmentCount
+                    await MainActor.run { task.segmentCount = segmentCount }
                 } else {
-                    segmentCount = task.supportsRange ? max(task.segmentCount, 1) : 1
+                    segmentCount = supportsRange ? max(storedSegCount, 1) : 1
+                }
+            }
+
+            // Check for existing file before downloading
+            let (currentSavePath, currentFileName) = await MainActor.run {
+                (task.savePath, task.fileName)
+            }
+            let destCheck = "\(currentSavePath)/\(currentFileName)"
+            if FileManager.default.fileExists(atPath: destCheck) {
+                let choice = await MainActor.run {
+                    Self.showFileConflictAlert(fileName: currentFileName, savePath: currentSavePath)
+                }
+                switch choice {
+                case .cancel:
+                    active.state = .failed
+                    await MainActor.run {
+                        task.state = .failed
+                        task.errorMessage = "Cancelled — file already exists"
+                    }
+                    return
+                case .overwrite:
+                    try? FileManager.default.removeItem(atPath: destCheck)
+                case .saveNew:
+                    let newName = Self.uniqueFileName(currentFileName, in: currentSavePath)
+                    await MainActor.run {
+                        task.fileName = newName
+                    }
                 }
             }
 
             // Phase 2: Download
             active.state = .downloading
-            task.state = .downloading
+            await MainActor.run { task.state = .downloading }
+
+            // Read task properties needed for download setup
+            let (fileSize, speedLimit, etag) = await MainActor.run {
+                (task.fileSize, task.speedLimit, task.etag)
+            }
 
             let downloader = SegmentedDownloader(bandwidthLimiter: limiter)
             active.downloader = downloader
-            if task.speedLimit > 0 {
-                downloader.setSpeedLimit(task.speedLimit)
+            if speedLimit > 0 {
+                downloader.setSpeedLimit(speedLimit)
             }
 
             // Create segment layout (deterministic from fileSize + segmentCount)
             var segments = downloader.createSegments(
-                fileSize: max(task.fileSize, 1),
+                fileSize: max(fileSize, 1),
                 segmentCount: segmentCount,
                 taskId: taskId
             )
@@ -190,6 +237,7 @@ final class DownloadEngine: @unchecked Sendable {
             active.speedTracker.start(initialBytes: alreadyDownloaded)
 
             // Set up progress callbacks
+            let capturedFileSize = fileSize
             downloader.onSegmentProgress = { [weak active] index, bytes, speed in
                 guard let active else { return }
                 if index < active.segments.count {
@@ -197,7 +245,7 @@ final class DownloadEngine: @unchecked Sendable {
                     active.segments[index].speed = speed
                 }
                 let total = active.segments.reduce(0) { $0 + $1.bytesDownloaded }
-                let remaining = task.fileSize - total
+                let remaining = capturedFileSize - total
                 active.speedTracker.update(totalBytes: total, remaining: remaining)
             }
 
@@ -220,39 +268,40 @@ final class DownloadEngine: @unchecked Sendable {
             try await downloader.download(
                 url: effectiveURL,
                 segments: segments,
-                etag: task.etag
+                etag: etag
             )
 
             // Phase 3: Merge
             active.state = .merging
-            task.state = .merging
+            await MainActor.run { task.state = .merging }
 
             let finalSegments = downloader.getSegments()
-            let destPath = "\(task.savePath)/\(task.fileName)"
+            let (savePath, fileName) = await MainActor.run { (task.savePath, task.fileName) }
+            let destPath = "\(savePath)/\(fileName)"
 
             try FileAssembler.assemble(
                 segments: finalSegments,
                 to: destPath,
-                expectedSize: task.fileSize
+                expectedSize: fileSize
             )
 
             FileAssembler.cleanupTempFiles(segments: finalSegments)
 
             // Done!
             active.state = .completed
-            task.state = .completed
-            task.dateCompleted = Date()
             active.speedTracker.reset()
 
-            let filePath = "\(task.savePath)/\(task.fileName)"
-            let fileName = task.fileName
-            let savePath = task.savePath
-            let shouldOpen = task.openOnComplete
-            let shouldShowInFinder = task.showInFinderOnComplete
+            let (shouldOpen, shouldShowInFinder) = await MainActor.run {
+                task.state = .completed
+                task.dateCompleted = Date()
+                try? modelContext.save()
+                return (task.openOnComplete, task.showInFinderOnComplete)
+            }
+
+            let filePath = destPath
             let completedTaskId = taskId
 
-            DispatchQueue.main.async {
-                // Post completion notification for the UI
+            await MainActor.run {
                 NotificationCenter.default.post(
                     name: .downloadCompleted,
                     object: completedTaskId
@@ -272,28 +321,66 @@ final class DownloadEngine: @unchecked Sendable {
 
         } catch is CancellationError {
             active.state = .paused
-            task.state = .paused
+            await MainActor.run { task.state = .paused }
         } catch {
             active.state = .failed
-            task.state = .failed
-            task.errorMessage = error.localizedDescription
+            await MainActor.run {
+                task.state = .failed
+                task.errorMessage = error.localizedDescription
+            }
         }
 
         downloadTasks[taskId] = nil
     }
 
     private func sendCompletionNotification(fileName: String) {
-        let content = UNMutableNotificationContent()
-        content.title = "Download Complete"
-        content.body = fileName
-        content.sound = AppSettings.shared.playSoundOnComplete ? .default : nil
+        if AppSettings.shared.playSoundOnComplete {
+            NSSound.beep()
+        }
+    }
 
-        let request = UNNotificationRequest(
-            identifier: UUID().uuidString,
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(request)
+    // MARK: - File Conflict
+
+    enum FileConflictChoice {
+        case overwrite, saveNew, cancel
+    }
+
+    @MainActor
+    private static func showFileConflictAlert(fileName: String, savePath: String) -> FileConflictChoice {
+        let alert = NSAlert()
+        alert.messageText = "File Already Exists"
+        alert.informativeText = "\"\(fileName)\" already exists in \(savePath). What would you like to do?"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Overwrite")
+        alert.addButton(withTitle: "Save as New File")
+        alert.addButton(withTitle: "Cancel")
+
+        let response = alert.runModal()
+        switch response {
+        case .alertFirstButtonReturn: return .overwrite
+        case .alertSecondButtonReturn: return .saveNew
+        default: return .cancel
+        }
+    }
+
+    private static func uniqueFileName(_ name: String, in directory: String) -> String {
+        let fm = FileManager.default
+        let nsName = name as NSString
+        let baseName = nsName.deletingPathExtension
+        let ext = nsName.pathExtension
+
+        var counter = 1
+        var candidate: String
+        repeat {
+            if ext.isEmpty {
+                candidate = "\(baseName) (\(counter))"
+            } else {
+                candidate = "\(baseName) (\(counter)).\(ext)"
+            }
+            counter += 1
+        } while fm.fileExists(atPath: "\(directory)/\(candidate)")
+
+        return candidate
     }
 }
 
@@ -307,9 +394,10 @@ final class ActiveDownload: Identifiable, @unchecked Sendable {
     var downloader: SegmentedDownloader?
 
     var progress: Double {
+        if state == .completed { return 1.0 }
         guard task.fileSize > 0 else { return 0 }
         let downloaded = segments.reduce(0) { $0 + $1.bytesDownloaded }
-        return Double(downloaded) / Double(task.fileSize)
+        return min(Double(downloaded) / Double(task.fileSize), 1.0)
     }
 
     var totalDownloaded: Int64 {

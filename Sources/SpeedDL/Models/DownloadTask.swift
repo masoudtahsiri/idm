@@ -106,8 +106,9 @@ final class DownloadTask {
     }
 
     var progress: Double {
+        if state == .completed { return 1.0 }
         guard fileSize > 0 else { return 0 }
-        return Double(bytesDownloaded) / Double(fileSize)
+        return min(Double(bytesDownloaded) / Double(fileSize), 1.0)
     }
 
     init(
